@@ -206,13 +206,19 @@ class GeminiLLM:
         for model in self.MODELS:
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={self.api_key}"
             try:
-                resp = session.post(endpoint, json=payload, stream=True, timeout=25)
+                resp = session.post(
+                    endpoint,
+                    json=payload,
+                    headers={"Accept-Encoding": "identity"},
+                    stream=True,
+                    timeout=25,
+                )
                 if resp.status_code == 200:
                     streamed_any = False
-                    for line in resp.iter_lines():
+                    for line in resp.iter_lines(chunk_size=1, decode_unicode=True):
                         if not line:
                             continue
-                        line_str = line.decode('utf-8') if isinstance(line, bytes) else line
+                        line_str = line if isinstance(line, str) else line.decode('utf-8')
                         if line_str.startswith('data: '):
                             try:
                                 data = json.loads(line_str[6:])
