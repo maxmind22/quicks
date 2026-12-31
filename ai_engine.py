@@ -11,6 +11,40 @@ from langchain_core.documents import Document
 # Index Configuration
 INDEX_NAME = os.environ.get('PINECONE_INDEX_NAME', 'demo-index')
 
+# Conversation memory bounds: caps keep prompt and embedding sizes predictable
+MAX_HISTORY_MESSAGES = 6
+MAX_HISTORY_MESSAGE_CHARS = 1000
+MAX_RETRIEVAL_QUERY_CHARS = 1500
+
+
+def sanitize_history(history):
+    """Validates, truncates and bounds conversation history to protect token budgets."""
+    if not isinstance(history, list):
+        return []
+    cleaned = []
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        content = content.strip()[:MAX_HISTORY_MESSAGE_CHARS]
+        if content:
+            cleaned.append({"role": role, "content": content})
+    return cleaned[-MAX_HISTORY_MESSAGES:]
+
+
+def build_search_query(query, history=None):
+    """Combines the previous user question with the follow-up so retrieval keeps context."""
+    last_user = next(
+        (m["content"] for m in reversed(sanitize_history(history)) if m["role"] == "user"),
+        "",
+    )
+    if not last_user:
+        return query
+    return f"{last_user} {query}".strip()[:MAX_RETRIEVAL_QUERY_CHARS]
+
 # Global cached HTTP session with persistent connection pooling
 _http_session = None
 
@@ -145,7 +179,7 @@ class GeminiLLM:
         if not self.api_key:
             raise ValueError("GOOGLE_API_KEY (or GEMINI_API_KEY) environment variable is missing.")
 
-    def _build_payload(self, query: str, context_documents: list):
+    def _build_payload(self, query: str, context_documents: list, history=None):
         context_parts = []
         for i, doc in enumerate(context_documents):
             source = doc.metadata.get("filename") or os.path.basename(doc.metadata.get("source", "")) or f"Document {i+1}"
@@ -161,20 +195,30 @@ class GeminiLLM:
             "Answer:"
         )
 
+        contents = []
+        for msg in sanitize_history(history):
+            role = "user" if msg["role"] == "user" else "model"
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"][0]["text"] += "\n" + msg["content"]
+            else:
+                contents.append({"role": role, "parts": [{"text": msg["content"]}]})
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"][0]["text"] += "\n\n" + prompt
+        else:
+            contents.append({"role": "user", "parts": [{"text": prompt}]})
+        while contents and contents[0]["role"] != "user":
+            contents.pop(0)
+
         return {
-            "contents": [
-                {
-                    "parts": [{"text": prompt}]
-                }
-            ],
+            "contents": contents,
             "generationConfig": {
                 "temperature": 0.2,
                 "maxOutputTokens": 1024
             }
         }
 
-    def answer_question(self, query: str, context_documents: list):
-        payload = self._build_payload(query, context_documents)
+    def answer_question(self, query: str, context_documents: list, history=None):
+        payload = self._build_payload(query, context_documents, history)
         session = get_http_session()
         last_error = None
 
@@ -198,9 +242,9 @@ class GeminiLLM:
             raise RuntimeError(f"Gemini API Error: {last_error}")
         return "Unable to generate an answer from the document context."
 
-    def stream_question(self, query: str, context_documents: list):
+    def stream_question(self, query: str, context_documents: list, history=None):
         """Streams answer tokens in real-time using Gemini SSE endpoint."""
-        payload = self._build_payload(query, context_documents)
+        payload = self._build_payload(query, context_documents, history)
         session = get_http_session()
 
         for model in self.MODELS:
@@ -237,7 +281,7 @@ class GeminiLLM:
                 continue
 
         # Fallback to synchronous generation if streaming was unavailable
-        yield self.answer_question(query, context_documents)
+        yield self.answer_question(query, context_documents, history)
 
 class SimplePineconeVectorStore:
     """
@@ -361,36 +405,36 @@ def query_index(query, user_id, k=3):
     )
     return vectorstore.similarity_search(query, k=k)
 
-def get_answer(query, user_id):
+def get_answer(query, user_id, history=None):
     """Executes RAG flow to fetch answer scoped to user's documents using Gemini."""
     if not check_credentials():
         return "Configuration Error: Google Gemini API key (GOOGLE_API_KEY) or Pinecone API key (PINECONE_API_KEY) is missing. Please set them in your environment variables."
         
     try:
-        similar_docs = query_index(query, user_id)
+        similar_docs = query_index(build_search_query(query, history), user_id)
         if not similar_docs:
             return "I couldn't find any relevant information in your uploaded documents. Please upload some files first!"
             
         llm = get_llm()
-        answer = llm.answer_question(query, similar_docs)
+        answer = llm.answer_question(query, similar_docs, history)
         return answer
     except Exception as e:
         return f"An error occurred while answering: {str(e)}"
 
-def stream_answer(query, user_id):
+def stream_answer(query, user_id, history=None):
     """Executes RAG flow and yields streaming answer tokens scoped to user's documents using Gemini."""
     if not check_credentials():
         yield "Configuration Error: Google Gemini API key or Pinecone API key is missing. Please set them in your environment variables."
         return
         
     try:
-        similar_docs = query_index(query, user_id)
+        similar_docs = query_index(build_search_query(query, history), user_id)
         if not similar_docs:
             yield "I couldn't find any relevant information in your uploaded documents. Please upload some files first!"
             return
             
         llm = get_llm()
-        for token in llm.stream_question(query, similar_docs):
+        for token in llm.stream_question(query, similar_docs, history):
             yield token
     except Exception as e:
         yield f"An error occurred while answering: {str(e)}"

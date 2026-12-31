@@ -7,6 +7,22 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
     }
 
+    // Bounded tab-local conversation memory (matches server-side sanitize_history limits)
+    const MAX_HISTORY_MESSAGES = 6;
+    const MAX_MESSAGE_CHARS = 1000;
+    const chatHistory = [];
+
+    function getPriorHistory() {
+        return chatHistory.slice(-MAX_HISTORY_MESSAGES);
+    }
+
+    function recordAssistant(text) {
+        chatHistory.push({ role: 'assistant', content: text.slice(0, MAX_MESSAGE_CHARS) });
+        if (chatHistory.length > MAX_HISTORY_MESSAGES) {
+            chatHistory.splice(0, chatHistory.length - MAX_HISTORY_MESSAGES);
+        }
+    }
+
     submitBtn.addEventListener('click', sendQuery);
 
     function updateBadge(queriesToday, maxQueries) {
@@ -26,6 +42,9 @@ document.addEventListener('DOMContentLoaded', () => {
         
         const queryText = inputField.value.trim();
         if (!queryText) return;
+
+        const priorHistory = getPriorHistory();
+        chatHistory.push({ role: 'user', content: queryText.slice(0, MAX_MESSAGE_CHARS) });
 
         // 1. Create and append User Message bubble
         const userBubble = document.createElement("div");
@@ -64,6 +83,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const formData = new FormData();
         formData.append('query', queryText);
+        formData.append('history', JSON.stringify(priorHistory));
 
         try {
             // Attempt ultra-fast SSE streaming first (< 1.8s TTFB)
@@ -126,6 +146,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 throw new Error("No answer generated from documents.");
             }
 
+            recordAssistant(fullAnswer);
+
         } catch (streamError) {
             console.warn("Streaming unavailable or interrupted, falling back to /search:", streamError);
             
@@ -143,8 +165,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const answerText = fallbackData.answer || JSON.stringify(fallbackData);
                 streamContentEl.innerHTML = escapeHtml(answerText).replace(/\n/g, '<br>');
                 updateBadge(fallbackData.queries_today, fallbackData.max_queries);
+                recordAssistant(answerText);
                 scrollToBottom();
             } catch (fallbackError) {
+                chatHistory.pop();
                 botBubble.innerHTML = `
                     <div class="chat-bubble chat-bubble-danger">
                         <div class="chat-bubble-author mb-1"><i class="fa-solid fa-triangle-exclamation me-1"></i>System Error</div>

@@ -18,7 +18,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from forms import RegisterForm, LoginForm, Files, Search
 from decorators import must_login
-from ai_engine import split_documents, save_embeddings, load_documents, get_answer, stream_answer, delete_user_file_embeddings, check_credentials
+from ai_engine import split_documents, save_embeddings, load_documents, get_answer, stream_answer, delete_user_file_embeddings, check_credentials, sanitize_history
 
 # Storage configuration (writable /tmp for serverless environments like Vercel)
 if os.environ.get('VERCEL'):
@@ -393,6 +393,19 @@ def dashboard():
         
     return render_template("dashboard.html", form=form, files=files, credentials_ok=credentials_ok, usage=usage)
 
+def parse_request_history():
+    """Extracts and bounds client-supplied conversation history."""
+    raw = request.form.get('history')
+    if raw is None and request.is_json:
+        body = request.get_json(silent=True) or {}
+        raw = body.get('history')
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+    return sanitize_history(raw)
+
 @app.route('/search', methods=['POST'])
 @must_login
 def search():
@@ -400,6 +413,8 @@ def search():
     if not query:
         return jsonify({"error": "Error: Empty query received."}), 400
     
+    history = parse_request_history()
+
     # Demo mode: purge expired documents
     purge_expired_documents()
 
@@ -411,7 +426,7 @@ def search():
         }), 429
 
     # Process the query using RAG scoped to current user
-    result = get_answer(query, current_user.id)
+    result = get_answer(query, current_user.id, history=history)
     
     # Log successful query
     try:
@@ -444,6 +459,8 @@ def search_stream():
             "error": f"Daily AI search limit reached ({queries_today}/{MAX_QUERIES_PER_DAY} questions used today). Quota resets at 00:00 UTC."
         }), 429
 
+    history = parse_request_history()
+
     # Log successful query
     try:
         db.session.add(QueryLog(user_id=current_user.id))
@@ -453,7 +470,7 @@ def search_stream():
 
     def generate():
         try:
-            for token in stream_answer(query, current_user.id):
+            for token in stream_answer(query, current_user.id, history=history):
                 yield f"data: {json.dumps({'token': token})}\n\n"
             yield f"data: {json.dumps({'done': True, 'queries_today': queries_today + 1, 'max_queries': MAX_QUERIES_PER_DAY})}\n\n"
         except Exception as e:
